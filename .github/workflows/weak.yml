@@ -1,0 +1,119 @@
+name: weakwifi
+on: push
+permissions:
+  contents: write
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
+        working-directory: dreamnail-v4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inject namespace
+        run: sed -i "s|__UUID_NAMESPACE__|${{ secrets.UUID_NAMESPACE }}|g" crates/dreamnail-plat/src/netcfg.rs
+      - name: Build harness + helper + xray
+        run: |
+          cargo build --release -p dreamnail-ffi --example stress 2>&1 | tail -2
+          cargo build --release -p dreamnail-tunhelper 2>&1 | tail -2
+          cp target/release/dreamnail-tunhelper target/release/examples/
+          curl -sSL --retry 3 -o x.zip https://github.com/XTLS/Xray-core/releases/download/v26.6.1/Xray-linux-64.zip
+          unzip -o -q x.zip xray -d target/release/examples/
+      - name: Simulate bad Wi-Fi on the link to the server (both directions)
+        run: |
+          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true
+          sudo modprobe ifb numifbs=1; sudo modprobe sch_netem
+          S=66.226.144.136; D=$(ip route get $S | grep -o 'dev [^ ]*' | cut -d' ' -f2)
+          # bursty loss (Gilbert-Elliott: calm state 0.5 %, bad bursts 40 %) + jitter, like a weak Wi-Fi
+          P="delay 15ms 12ms distribution normal loss gemodel 3% 25% 40% 0.5%"
+          sudo tc qdisc del dev $D root 2>/dev/null || true
+          sudo tc qdisc del dev $D ingress 2>/dev/null || true
+          sudo tc qdisc del dev $D clsact 2>/dev/null || true
+          tc qdisc show dev $D
+          set -x
+          sudo tc qdisc add dev $D root handle 1: prio
+          sudo tc qdisc add dev $D parent 1:3 handle 30: netem $P
+          sudo tc filter add dev $D protocol ip parent 1:0 prio 3 u32 match ip dst $S flowid 1:3
+          sudo ip link set ifb0 up
+          sudo tc qdisc add dev $D handle ffff: ingress
+          sudo tc filter add dev $D parent ffff: protocol ip u32 match ip src $S action mirred egress redirect dev ifb0
+          sudo tc qdisc add dev ifb0 root netem $P
+          python3 -c "import socket,time,sys
+          ok=[];bad=0
+          for i in range(30):
+              t=time.time()
+              try: socket.create_connection((sys.argv[1],22),timeout=3).close(); ok.append((time.time()-t)*1000)
+              except Exception: bad+=1
+              time.sleep(0.2)
+          ok.sort(); print('tcp connect to server: %d ok, %d failed, median %.0f ms' % (len(ok),bad,ok[len(ok)//2] if ok else -1))" $S | tee ../netem.txt || true
+      - name: Bench
+        env:
+          DN_U: ${{ secrets.DN_TEST_USER }}
+          DN_P: ${{ secrets.DN_TEST_PASS }}
+        run: |
+          EX=$PWD/target/release/examples
+          T=$(mktemp -d)
+          sudo env "PATH=$PATH" "DN_U=$DN_U" "DN_P=$DN_P" DN_STRESS_MACHINE_OK=1 DREAMNAIL_NO_OTA=1 \
+            "DREAMNAIL_DATA_DIR=$T" "DREAMNAIL_XRAY=$EX/xray" \
+            perl -e 'alarm shift; exec @ARGV' 3300 $EX/stress weak 3 20 2>&1 | tee ../bench.log || true
+          { echo "--- link ---"; cat ../netem.txt; echo "--- bench ---"; grep -vE "^\[timing\]" ../bench.log; } > ../results-weak.txt
+      - name: Publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s ../results-weak.txt ] || echo 'no results (job failed early)' > ../results-weak.txt
+          gh release create weakwifi ../results-weak.txt --title weakwifi --notes x -R "$GITHUB_REPOSITORY"
+  bench-mac:
+    runs-on: macos-15
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
+        working-directory: dreamnail-v4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inject namespace
+        run: sed -i.bak "s|__UUID_NAMESPACE__|${{ secrets.UUID_NAMESPACE }}|g" crates/dreamnail-plat/src/netcfg.rs
+      - name: Build harness + helper + xray
+        run: |
+          cargo build --release -p dreamnail-ffi --example stress 2>&1 | tail -2
+          cargo build --release -p dreamnail-tunhelper 2>&1 | tail -2
+          cp target/release/dreamnail-tunhelper target/release/examples/
+          curl -sSL --retry 3 -o x.zip https://github.com/XTLS/Xray-core/releases/download/v26.6.1/Xray-macos-arm64-v8a.zip
+          unzip -o -q x.zip xray -d target/release/examples/
+      - name: Simulate bad Wi-Fi (macOS dummynet, server traffic only)
+        run: |
+          S=66.226.144.136
+          sudo dnctl pipe 1 config delay 15 plr 0.03
+          sudo dnctl pipe 2 config delay 15 plr 0.03
+          printf 'dummynet out quick proto tcp from any to %s pipe 1\ndummynet in quick proto tcp from %s to any pipe 2\n' $S $S | sudo pfctl -f - 2>&1 | tail -2 || true
+          sudo pfctl -E 2>&1 | tail -1 || true
+          python3 -c "import socket,time,sys
+          ok=[];bad=0
+          for i in range(30):
+              t=time.time()
+              try: socket.create_connection((sys.argv[1],22),timeout=3).close(); ok.append((time.time()-t)*1000)
+              except Exception: bad+=1
+              time.sleep(0.2)
+          ok.sort(); print('tcp connect to server: %d ok, %d failed, median %.0f ms' % (len(ok),bad,ok[len(ok)//2] if ok else -1))" $S | tee ../netem.txt || true
+      - name: Bench
+        env:
+          DN_U: ${{ secrets.DN_TEST_USER }}
+          DN_P: ${{ secrets.DN_TEST_PASS }}
+        run: |
+          EX=$PWD/target/release/examples
+          T=$(mktemp -d)
+          sudo env "PATH=$PATH" "DN_U=$DN_U" "DN_P=$DN_P" DN_STRESS_MACHINE_OK=1 DREAMNAIL_NO_OTA=1 \
+            "DREAMNAIL_DATA_DIR=$T" "DREAMNAIL_XRAY=$EX/xray" \
+            perl -e 'alarm shift; exec @ARGV' 3300 $EX/stress weak 3 20 2>&1 | tee ../bench.log || true
+          { echo "--- link ---"; cat ../netem.txt; echo "--- bench ---"; grep -vE "^\[timing\]" ../bench.log; } > ../results-weak-mac.txt
+      - name: Publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s ../results-weak-mac.txt ] || echo 'no results (job failed early)' > ../results-weak-mac.txt
+          gh release create weakwifi-mac ../results-weak-mac.txt --title weakwifi-mac --notes x -R "$GITHUB_REPOSITORY"
